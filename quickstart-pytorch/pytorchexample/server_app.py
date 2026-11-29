@@ -1,4 +1,3 @@
-
 """EuroSAT RGB: Flower server with random FedAvg experiment logging."""
 
 import csv
@@ -10,8 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-import torch
 import flwr
+import torch
 
 from flwr.app import (
     ArrayRecord,
@@ -26,7 +25,29 @@ from flwr.serverapp.strategy import FedAvg
 from pytorchexample.task import (
     BASE_SEED,
     DATASET_NAME,
+    NUM_CLASSES,
+    NUM_PARTITIONS,
     DIRICHLET_ALPHA,
+    MIN_PARTITION_SIZE,
+    LOCAL_VALIDATION_SIZE,
+    MODEL_NAME,
+    MODEL_WEIGHTS,
+    IMAGE_SIZE,
+    NORMALIZE_MEAN,
+    NORMALIZE_STD,
+    OPTIMIZER_NAME,
+    MOMENTUM,
+    WEIGHT_DECAY,
+    LOSS_FUNCTION,
+    SCHEDULER_NAME,
+    FRACTION_TRAIN,
+    MIN_TRAIN_NODES,
+    MIN_AVAILABLE_NODES,
+    AGGREGATION_STRATEGY,
+    AGGREGATION_WEIGHTED_BY,
+    CENTRALIZED_VALIDATION,
+    CLIENT_SIDE_EVALUATION,
+    FINAL_TEST_EVALUATION,
     MobileNetV2,
     load_centralized_dataset,
     load_test_dataset,
@@ -39,23 +60,155 @@ from pytorchexample.task import (
 # Experiment configuration and result storage
 # ---------------------------------------------------------------------
 
-RESULTS_DIR = Path("results/random_baseline")
-MODELS_DIR = RESULTS_DIR / "models"
+EXPERIMENT_NAME = "random_baseline"
 
-RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-MODELS_DIR.mkdir(parents=True, exist_ok=True)
+RESULTS_ROOT = Path("results")
+
+RESULTS_DIR = None
+MODELS_DIR = None
+
+CURRENT_BATCH_SIZE = 32
 
 
-# Histories collected during training
+def initialize_result_directory():
+    """Create a unique directory for this experiment run."""
+
+    global RESULTS_DIR
+    global MODELS_DIR
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+    RESULTS_DIR = (
+        RESULTS_ROOT
+        / EXPERIMENT_NAME
+        / f"run_{timestamp}"
+    )
+
+    MODELS_DIR = RESULTS_DIR / "models"
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=False)
+    MODELS_DIR.mkdir(parents=True, exist_ok=False)
+
+    return RESULTS_DIR
+
+
+# ---------------------------------------------------------------------
+# Experiment histories
+# ---------------------------------------------------------------------
+
 validation_history = []
 training_history = []
 client_training_details = []
 round_timing_history = []
 
-# Best model according to centralized validation accuracy
 best_validation_accuracy = -1.0
 best_validation_round = None
 best_model_state = None
+
+
+def reset_experiment_histories():
+    """Clear all in-memory histories before a new experiment."""
+
+    global best_validation_accuracy
+    global best_validation_round
+    global best_model_state
+
+    validation_history.clear()
+    training_history.clear()
+    client_training_details.clear()
+    round_timing_history.clear()
+
+    best_validation_accuracy = -1.0
+    best_validation_round = None
+    best_model_state = None
+
+
+# ---------------------------------------------------------------------
+# Experiment configuration metadata
+# ---------------------------------------------------------------------
+
+def build_experiment_config(context):
+    """Build a complete configuration record for this experiment."""
+
+    num_rounds = context.run_config["num-server-rounds"]
+    local_epochs = context.run_config["local-epochs"]
+    batch_size = context.run_config["batch-size"]
+    learning_rate = context.run_config["learning-rate"]
+    fraction_evaluate = context.run_config["fraction-evaluate"]
+
+    expected_clients = max(
+        MIN_TRAIN_NODES,
+        int(FRACTION_TRAIN * NUM_PARTITIONS),
+    )
+
+    return {
+        # Experiment identification
+        "experiment_name": EXPERIMENT_NAME,
+        "selection_strategy": "random",
+        "start_time_utc": datetime.now(timezone.utc).isoformat(),
+
+        # Dataset
+        "dataset": DATASET_NAME,
+        "num_classes": NUM_CLASSES,
+        "image_size": IMAGE_SIZE,
+        "normalization_mean": NORMALIZE_MEAN,
+        "normalization_std": NORMALIZE_STD,
+
+        # Federated data partitioning
+        "num_clients": NUM_PARTITIONS,
+        "partitioning_method": "Dirichlet",
+        "dirichlet_alpha": DIRICHLET_ALPHA,
+        "min_partition_size": MIN_PARTITION_SIZE,
+        "local_validation_size": LOCAL_VALIDATION_SIZE,
+        "partition_seed": BASE_SEED,
+
+        # Model
+        "model": MODEL_NAME,
+        "pretrained_weights": MODEL_WEIGHTS,
+
+        # Local training
+        "num_rounds": num_rounds,
+        "local_epochs": local_epochs,
+        "batch_size": batch_size,
+        "learning_rate": learning_rate,
+        "optimizer": OPTIMIZER_NAME,
+        "momentum": MOMENTUM,
+        "weight_decay": WEIGHT_DECAY,
+        "loss_function": LOSS_FUNCTION,
+        "learning_rate_scheduler": SCHEDULER_NAME,
+
+        # Client selection
+        "fraction_train": FRACTION_TRAIN,
+        "expected_clients_selected_per_round": expected_clients,
+        "min_train_nodes": MIN_TRAIN_NODES,
+        "min_available_nodes": MIN_AVAILABLE_NODES,
+        "fraction_evaluate": fraction_evaluate,
+
+        # Aggregation
+        "aggregation_strategy": AGGREGATION_STRATEGY,
+        "aggregation_weighted_by": AGGREGATION_WEIGHTED_BY,
+
+        # Evaluation
+        "centralized_validation": CENTRALIZED_VALIDATION,
+        "client_side_evaluation": CLIENT_SIDE_EVALUATION,
+        "final_test_evaluation": FINAL_TEST_EVALUATION,
+
+        # Reproducibility
+        "seed": BASE_SEED,
+
+        # Runtime environment
+        "python_version": sys.version,
+        "platform": platform.platform(),
+        "pytorch_version": str(torch.__version__),
+        "flower_version": flwr.__version__,
+        "cuda_available": torch.cuda.is_available(),
+        "cuda_device": (
+            torch.cuda.get_device_name(0)
+            if torch.cuda.is_available()
+            else None
+        ),
+        "torch_num_threads": torch.get_num_threads(),
+    }
 
 
 # ---------------------------------------------------------------------
@@ -75,11 +228,96 @@ def save_csv(rows, filepath, fieldnames):
 
 
 def save_json(data, filepath):
-    """Save a dictionary as a formatted JSON file."""
+    """Save a dictionary as formatted JSON."""
 
     with open(filepath, "w", encoding="utf-8") as file:
         json.dump(data, file, indent=4)
 
+
+# ---------------------------------------------------------------------
+# Client participation statistics
+# ---------------------------------------------------------------------
+
+def save_client_participation():
+    """
+    Save successful participation statistics for every client.
+
+    This counts clients that successfully returned training results.
+    It does not count selected clients that failed to respond.
+    """
+
+    participation = {
+        client_id: {
+            "client_id": client_id,
+            "successful_participations": 0,
+            "total_training_time_seconds": 0.0,
+            "total_samples_processed": 0,
+        }
+        for client_id in range(NUM_PARTITIONS)
+    }
+
+    for row in client_training_details:
+
+        client_id = int(row["partition_id"])
+
+        stats = participation[client_id]
+
+        stats["successful_participations"] += 1
+
+        stats["total_training_time_seconds"] += float(
+            row["actual_training_time_seconds"]
+        )
+
+        stats["total_samples_processed"] += int(
+            row["num_examples"]
+        )
+
+    total_rounds = len(round_timing_history)
+
+    rows = []
+
+    for client_id, stats in participation.items():
+
+        successful = stats["successful_participations"]
+        total_time = stats["total_training_time_seconds"]
+
+        rows.append({
+            "client_id": client_id,
+            "successful_participations": successful,
+            "participation_percentage": (
+                successful / total_rounds * 100
+                if total_rounds > 0 else 0.0
+            ),
+            "total_training_time_seconds": total_time,
+            "average_training_time_seconds": (
+                total_time / successful
+                if successful > 0 else 0.0
+            ),
+            "total_samples_processed": stats["total_samples_processed"],
+            "average_samples_per_participation": (
+                stats["total_samples_processed"] / successful
+                if successful > 0 else 0.0
+            ),
+        })
+
+    save_csv(
+        rows,
+        RESULTS_DIR / "client_participation.csv",
+        [
+            "client_id",
+            "successful_participations",
+            "participation_percentage",
+            "total_training_time_seconds",
+            "average_training_time_seconds",
+            "total_samples_processed",
+            "average_samples_per_participation",
+        ],
+    )
+
+
+# ---------------------------------------------------------------------
+# Save experiment histories
+# ---------------------------------------------------------------------
 
 def save_training_results():
     """Save training, client and round histories."""
@@ -128,6 +366,8 @@ def save_training_results():
         ],
     )
 
+    save_client_participation()
+
 
 def save_validation_results():
     """Save centralized validation history."""
@@ -152,7 +392,7 @@ class RandomLoggingFedAvg(FedAvg):
     Standard FedAvg with random client selection.
 
     This class does not change the selection algorithm.
-    It only records the selected nodes and their training metrics.
+    It records selected server nodes and client training metrics.
     """
 
     def __init__(self, **kwargs):
@@ -168,7 +408,7 @@ class RandomLoggingFedAvg(FedAvg):
         config: ConfigRecord,
         grid: Grid,
     ) -> Iterable[Message]:
-        """Record the start time and selected node IDs."""
+        """Record round start time and selected node IDs."""
 
         start_time = time.perf_counter()
 
@@ -203,10 +443,8 @@ class RandomLoggingFedAvg(FedAvg):
         server_round: int,
         replies: Iterable[Message],
     ) -> tuple[ArrayRecord | None, MetricRecord | None]:
-        """Record individual client metrics, then perform normal FedAvg."""
+        """Record client metrics, then perform normal FedAvg."""
 
-        # Convert to a list because we need to inspect the replies
-        # before passing them to the original FedAvg implementation.
         replies = list(replies)
 
         round_client_times = []
@@ -225,6 +463,7 @@ class RandomLoggingFedAvg(FedAvg):
             train_loss = float(metrics["train_loss"])
             num_examples = int(metrics["num-examples"])
             num_batches = int(metrics["num-batches"])
+
             actual_training_time = float(
                 metrics["actual_training_time"]
             )
@@ -263,7 +502,7 @@ class RandomLoggingFedAvg(FedAvg):
                 flush=True,
             )
 
-        # Perform the original Flower FedAvg aggregation.
+        # Perform standard Flower FedAvg aggregation.
         aggregation_start = time.perf_counter()
 
         aggregated_arrays, aggregated_metrics = super().aggregate_train(
@@ -275,7 +514,7 @@ class RandomLoggingFedAvg(FedAvg):
             time.perf_counter() - aggregation_start
         )
 
-        # Calculate elapsed time since clients were selected.
+        # Calculate elapsed time from selection until aggregation ends.
         round_start = self.round_start_times.get(server_round)
 
         if round_start is not None:
@@ -290,6 +529,7 @@ class RandomLoggingFedAvg(FedAvg):
 
         # Record aggregated metrics.
         if aggregated_metrics is not None:
+
             training_history.append({
                 "round": server_round,
                 "train_loss_weighted": aggregated_metrics.get(
@@ -305,34 +545,40 @@ class RandomLoggingFedAvg(FedAvg):
         # Record round timing.
         round_timing_history.append({
             "round": server_round,
+
             "selected_node_ids": ";".join(
                 str(x)
                 for x in self.selected_node_ids.get(server_round, [])
             ),
+
             "successful_partition_ids": ";".join(
                 str(x)
                 for x in successful_partition_ids
             ),
+
             "num_successful_clients": len(round_client_times),
+
             "mean_client_training_time_seconds": (
                 sum(round_client_times) / len(round_client_times)
                 if round_client_times else ""
             ),
+
             "max_client_training_time_seconds": (
                 max(round_client_times)
                 if round_client_times else ""
             ),
+
             "min_client_training_time_seconds": (
                 min(round_client_times)
                 if round_client_times else ""
             ),
+
             "pre_aggregation_elapsed_seconds": pre_aggregation_seconds,
             "aggregation_seconds": aggregation_seconds,
             "round_duration_seconds": round_duration,
         })
 
         # Save after every completed training round.
-        # This protects the experiment history if the run is interrupted.
         save_training_results()
 
         print(
@@ -356,88 +602,99 @@ app = ServerApp()
 def main(grid: Grid, context: Context) -> None:
     """Run random-selection federated learning and save its results."""
 
-    global best_validation_accuracy
-    global best_validation_round
-    global best_model_state
+    global CURRENT_BATCH_SIZE
 
-    # Read experiment configuration.
+    # -------------------------------------------------------------
+    # Initialize experiment
+    # -------------------------------------------------------------
+
+    initialize_result_directory()
+    reset_experiment_histories()
+
+    print(
+        f"\nResults directory: {RESULTS_DIR.resolve()}",
+        flush=True,
+    )
+
+    # Read runtime configuration from Flower.
     fraction_evaluate = context.run_config["fraction-evaluate"]
     num_rounds = context.run_config["num-server-rounds"]
     lr = context.run_config["learning-rate"]
     batch_size = context.run_config["batch-size"]
-    local_epochs = context.run_config["local-epochs"]
 
-    # Set random seeds.
+    CURRENT_BATCH_SIZE = batch_size
+
+    # -------------------------------------------------------------
+    # Reproducibility
+    # -------------------------------------------------------------
+
     set_seed(BASE_SEED)
 
-    # Initialize the global model.
+    # -------------------------------------------------------------
+    # Initialize global model
+    # -------------------------------------------------------------
+
     global_model = MobileNetV2()
+
+    # Save exact initial model weights.
+    torch.save(
+        global_model.state_dict(),
+        MODELS_DIR / "initial_model.pt",
+    )
+
     arrays = ArrayRecord(global_model.state_dict())
 
-    # Save experiment configuration before training starts.
-    experiment_config = {
-        "experiment_name": "random_baseline",
-        "selection_strategy": "random",
-        "dataset": DATASET_NAME,
-        "model": "MobileNetV2",
-        "num_classes": 10,
-        "num_clients": 5,
-        "clients_selected_per_round": 3,
-        "fraction_train": 0.6,
-        "fraction_evaluate": fraction_evaluate,
-        "num_rounds": num_rounds,
-        "local_epochs": local_epochs,
-        "batch_size": batch_size,
-        "learning_rate": lr,
-        "optimizer": "SGD",
-        "momentum": 0.9,
-        "dirichlet_alpha": DIRICHLET_ALPHA,
-        "seed": BASE_SEED,
-        "centralized_validation": True,
-        "test_evaluation": "Once after training",
-        "python_version": sys.version,
-        "platform": platform.platform(),
-        "pytorch_version": torch.__version__,
-        "flower_version": flwr.__version__,
-        "cuda_available": torch.cuda.is_available(),
-        "cuda_device": (
-            torch.cuda.get_device_name(0)
-            if torch.cuda.is_available()
-            else None
-        ),
-        "torch_num_threads": torch.get_num_threads(),
-        "start_time_utc": datetime.now(timezone.utc).isoformat(),
-    }
+    # -------------------------------------------------------------
+    # Save experiment configuration
+    # -------------------------------------------------------------
+
+    experiment_config = build_experiment_config(context)
 
     save_json(
         experiment_config,
         RESULTS_DIR / "experiment_config.json",
     )
 
-    # Initialize standard FedAvg with random selection.
+    # -------------------------------------------------------------
+    # Initialize FedAvg
+    # -------------------------------------------------------------
+
     strategy = RandomLoggingFedAvg(
-        fraction_train=0.6,
+        fraction_train=FRACTION_TRAIN,
         fraction_evaluate=fraction_evaluate,
-        min_train_nodes=3,
-        min_available_nodes=5,
+        min_train_nodes=MIN_TRAIN_NODES,
+        min_available_nodes=MIN_AVAILABLE_NODES,
     )
 
-    print("\nStarting random-selection experiment...", flush=True)
+    print(
+        "\nStarting random-selection experiment...",
+        flush=True,
+    )
 
     experiment_start = time.perf_counter()
 
-    # Run federated training.
+    # -------------------------------------------------------------
+    # Federated training
+    # -------------------------------------------------------------
+
     result = strategy.start(
         grid=grid,
         initial_arrays=arrays,
         train_config=ConfigRecord({"lr": lr}),
         num_rounds=num_rounds,
-        evaluate_fn=global_evaluate,
+        evaluate_fn=(
+            global_evaluate
+            if CENTRALIZED_VALIDATION
+            else None
+        ),
     )
 
     training_runtime = time.perf_counter() - experiment_start
 
-    # Save final model.
+    # -------------------------------------------------------------
+    # Save final model
+    # -------------------------------------------------------------
+
     final_state_dict = result.arrays.to_torch_state_dict()
 
     torch.save(
@@ -445,75 +702,105 @@ def main(grid: Grid, context: Context) -> None:
         MODELS_DIR / "final_model.pt",
     )
 
-    # Save best model according to centralized validation accuracy.
+    # Save best validation model.
     if best_model_state is not None:
+
         torch.save(
             best_model_state,
             MODELS_DIR / "best_model.pt",
         )
 
-    # -----------------------------------------------------------------
+    # -------------------------------------------------------------
     # Final test evaluation
-    # -----------------------------------------------------------------
+    # -------------------------------------------------------------
 
-    print("\nEvaluating final model on the test dataset...", flush=True)
+    test_runtime = 0.0
+    test_loss = None
+    test_accuracy = None
 
-    final_model = MobileNetV2()
-    final_model.load_state_dict(final_state_dict)
+    if FINAL_TEST_EVALUATION:
 
-    device = torch.device(
-        "cuda:0" if torch.cuda.is_available() else "cpu"
+        print(
+            "\nEvaluating final model on the test dataset...",
+            flush=True,
+        )
+
+        final_model = MobileNetV2()
+        final_model.load_state_dict(final_state_dict)
+
+        device = torch.device(
+            "cuda:0" if torch.cuda.is_available() else "cpu"
+        )
+
+        final_model.to(device)
+
+        test_dataloader = load_test_dataset(
+            batch_size=batch_size
+        )
+
+        test_start = time.perf_counter()
+
+        test_loss, test_accuracy = test(
+            final_model,
+            test_dataloader,
+            device,
+        )
+
+        test_runtime = time.perf_counter() - test_start
+
+        test_results = {
+            "model_evaluated": "final_model",
+            "test_loss": test_loss,
+            "test_accuracy": test_accuracy,
+            "test_accuracy_percentage": test_accuracy * 100,
+            "num_test_samples": len(test_dataloader.dataset),
+            "test_evaluation_time_seconds": test_runtime,
+            "best_validation_accuracy": (
+                best_validation_accuracy
+                if best_validation_accuracy >= 0 else None
+            ),
+            "best_validation_round": best_validation_round,
+        }
+
+        save_json(
+            test_results,
+            RESULTS_DIR / "test_results.json",
+        )
+
+    # -------------------------------------------------------------
+    # Final experiment summary
+    # -------------------------------------------------------------
+
+    final_validation_accuracy = (
+        validation_history[-1]["validation_accuracy"]
+        if validation_history else None
     )
-    final_model.to(device)
 
-    test_dataloader = load_test_dataset(batch_size=batch_size)
-
-    test_start = time.perf_counter()
-
-    test_loss, test_accuracy = test(
-        final_model,
-        test_dataloader,
-        device,
+    final_validation_loss = (
+        validation_history[-1]["validation_loss"]
+        if validation_history else None
     )
 
-    test_runtime = time.perf_counter() - test_start
-
-    test_results = {
-        "model_evaluated": "final_model",
-        "test_loss": test_loss,
-        "test_accuracy": test_accuracy,
-        "test_accuracy_percentage": test_accuracy * 100,
-        "num_test_samples": len(test_dataloader.dataset),
-        "test_evaluation_time_seconds": test_runtime,
-        "best_validation_accuracy": best_validation_accuracy,
-        "best_validation_accuracy_percentage":
-            best_validation_accuracy * 100,
-        "best_validation_round": best_validation_round,
-    }
-
-    save_json(
-        test_results,
-        RESULTS_DIR / "test_results.json",
-    )
-
-    # Save final experiment summary.
     summary = {
+        "experiment_name": EXPERIMENT_NAME,
         "training_runtime_seconds": training_runtime,
         "training_runtime_minutes": training_runtime / 60,
         "test_evaluation_time_seconds": test_runtime,
-        "final_validation_accuracy": (
-            validation_history[-1]["validation_accuracy"]
-            if validation_history else None
+
+        "final_validation_accuracy": final_validation_accuracy,
+        "final_validation_loss": final_validation_loss,
+
+        "best_validation_accuracy": (
+            best_validation_accuracy
+            if best_validation_accuracy >= 0 else None
         ),
-        "final_validation_loss": (
-            validation_history[-1]["validation_loss"]
-            if validation_history else None
-        ),
-        "best_validation_accuracy": best_validation_accuracy,
         "best_validation_round": best_validation_round,
+
         "final_test_accuracy": test_accuracy,
         "final_test_loss": test_loss,
-        "completed_rounds": len(training_history),
+
+        "completed_rounds": len(round_timing_history),
+
         "experiment_end_time_utc": datetime.now(
             timezone.utc
         ).isoformat(),
@@ -524,16 +811,56 @@ def main(grid: Grid, context: Context) -> None:
         RESULTS_DIR / "experiment_summary.json",
     )
 
+    # Ensure final participation and history files are up to date.
+    save_training_results()
+    save_validation_results()
+
+    # -------------------------------------------------------------
+    # Display final results
+    # -------------------------------------------------------------
+
     print("\n" + "=" * 55)
     print("RANDOM BASELINE EXPERIMENT COMPLETED")
     print("=" * 55)
-    print(f"Training time: {training_runtime / 60:.2f} minutes")
-    print(f"Final validation accuracy: {summary['final_validation_accuracy']:.4f}")
-    print(f"Best validation accuracy: {best_validation_accuracy:.4f}")
-    print(f"Best validation round: {best_validation_round}")
-    print(f"Final test accuracy: {test_accuracy:.4f}")
-    print(f"Final test loss: {test_loss:.4f}")
-    print(f"Results saved in: {RESULTS_DIR.resolve()}")
+
+    print(
+        f"Training time: {training_runtime / 60:.2f} minutes"
+    )
+
+    print(
+        f"Final validation accuracy: "
+        f"{final_validation_accuracy}"
+    )
+
+    print(
+        f"Best validation accuracy: "
+        f"{summary['best_validation_accuracy']}"
+    )
+
+    print(
+        f"Best validation round: {best_validation_round}"
+    )
+
+    if test_accuracy is not None:
+
+        print(
+            f"Final test accuracy: {test_accuracy:.4f}"
+        )
+
+        print(
+            f"Final test loss: {test_loss:.4f}"
+        )
+
+    else:
+        print("Final test evaluation was disabled.")
+
+    print(
+        f"Completed rounds: {summary['completed_rounds']}"
+    )
+
+    print(
+        f"Results saved in: {RESULTS_DIR.resolve()}"
+    )
 
 
 # ---------------------------------------------------------------------
@@ -545,8 +872,7 @@ def global_evaluate(
     arrays: ArrayRecord,
 ) -> MetricRecord:
     """
-    Evaluate the aggregated global model on the centralized
-    validation dataset after each round.
+    Evaluate the aggregated global model on centralized validation data.
     """
 
     global best_validation_accuracy
@@ -554,14 +880,20 @@ def global_evaluate(
     global best_model_state
 
     model = MobileNetV2()
-    model.load_state_dict(arrays.to_torch_state_dict())
+
+    model.load_state_dict(
+        arrays.to_torch_state_dict()
+    )
 
     device = torch.device(
         "cuda:0" if torch.cuda.is_available() else "cpu"
     )
+
     model.to(device)
 
-    validation_dataloader = load_centralized_dataset()
+    validation_dataloader = load_centralized_dataset(
+        batch_size=CURRENT_BATCH_SIZE
+    )
 
     val_loss, val_acc = test(
         model,
@@ -582,8 +914,9 @@ def global_evaluate(
         "validation_accuracy": val_acc,
     })
 
-    # Keep the model with the highest validation accuracy.
+    # Save the model with the highest validation accuracy.
     if val_acc > best_validation_accuracy:
+
         best_validation_accuracy = val_acc
         best_validation_round = server_round
 
@@ -597,7 +930,6 @@ def global_evaluate(
             MODELS_DIR / "best_model.pt",
         )
 
-    # Save validation results after every evaluation.
     save_validation_results()
 
     return MetricRecord({

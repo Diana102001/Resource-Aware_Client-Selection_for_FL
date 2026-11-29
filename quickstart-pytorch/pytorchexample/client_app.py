@@ -8,13 +8,13 @@ from flwr.app import ArrayRecord, Context, Message, MetricRecord, RecordDict
 from flwr.clientapp import ClientApp
 
 from pytorchexample.task import (
+    BASE_SEED,
     MobileNetV2,
     load_data,
     set_seed,
     test as test_fn,
     train as train_fn,
 )
-
 app = ClientApp()
 
 
@@ -31,7 +31,7 @@ def train(msg: Message, context: Context):
     )
 
     # Reproducibility
-    set_seed(42 + partition_id)
+    set_seed(BASE_SEED + partition_id)
 
     # Initialize model and load global parameters
     model = MobileNetV2()
@@ -106,8 +106,7 @@ def evaluate(msg: Message, context: Context):
     num_partitions = context.node_config["num-partitions"]
     batch_size = context.run_config["batch-size"]
 
-    set_seed(42 + partition_id)
-
+    set_seed(BASE_SEED + partition_id)
     model = MobileNetV2()
     model.load_state_dict(
         msg.content["arrays"].to_torch_state_dict()
