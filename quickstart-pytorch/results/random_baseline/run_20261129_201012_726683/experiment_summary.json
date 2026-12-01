@@ -1,0 +1,14 @@
+{
+    "experiment_name": "random_baseline",
+    "training_runtime_seconds": 4197.5599363,
+    "training_runtime_minutes": 69.95933227166667,
+    "test_evaluation_time_seconds": 33.68564399999923,
+    "final_validation_accuracy": 0.6888888888888889,
+    "final_validation_loss": 1.1614416214934102,
+    "best_validation_accuracy": 0.7075925925925926,
+    "best_validation_round": 19,
+    "final_test_accuracy": 0.6825925925925926,
+    "final_test_loss": 1.1632724228170184,
+    "completed_rounds": 30,
+    "experiment_end_time_utc": "2026-11-29T20:20:45.332473+00:00"
+}
