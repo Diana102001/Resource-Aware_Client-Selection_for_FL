@@ -1,0 +1,14 @@
+{
+    "experiment_name": "fastest_first",
+    "training_runtime_seconds": 2281.5867807999894,
+    "training_runtime_minutes": 38.02644634666649,
+    "test_evaluation_time_seconds": 18.692960899992613,
+    "final_validation_accuracy": 0.2725925925925926,
+    "final_validation_loss": 3.266125589741601,
+    "best_validation_accuracy": 0.3101851851851852,
+    "best_validation_round": 20,
+    "final_test_accuracy": 0.2851851851851852,
+    "final_test_loss": 3.160188446353983,
+    "completed_rounds": 30,
+    "experiment_end_time_utc": "2026-12-02T08:27:17.364393+00:00"
+}

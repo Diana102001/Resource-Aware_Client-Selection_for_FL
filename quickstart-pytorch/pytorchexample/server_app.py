@@ -17,7 +17,9 @@ from flwr.app import (
     ConfigRecord,
     Context,
     Message,
+    MessageType,
     MetricRecord,
+    RecordDict,
 )
 from flwr.serverapp import Grid, ServerApp
 from flwr.serverapp.strategy import FedAvg
@@ -60,7 +62,7 @@ from pytorchexample.task import (
 # Experiment configuration and result storage
 # ---------------------------------------------------------------------
 
-EXPERIMENT_NAME = "random_baseline"
+EXPERIMENT_NAME = "fastest_first"
 
 RESULTS_ROOT = Path("results")
 
@@ -144,7 +146,14 @@ def build_experiment_config(context):
     return {
         # Experiment identification
         "experiment_name": EXPERIMENT_NAME,
-        "selection_strategy": "random",
+        "selection_strategy": "fastest_first",
+        "selection_policy": (
+            "Round 1: random selection; subsequent rounds prioritize "
+            "clients without timing history; once all clients are measured, "
+            "select the clients with the lowest average historical "
+            "training time"
+        ),
+        "selection_metric": "mean_actual_training_time_seconds",
         "start_time_utc": datetime.now(timezone.utc).isoformat(),
 
         # Dataset
@@ -354,6 +363,7 @@ def save_training_results():
         RESULTS_DIR / "round_timing.csv",
         [
             "round",
+            "selection_stage",
             "selected_node_ids",
             "successful_partition_ids",
             "num_successful_clients",
@@ -387,12 +397,20 @@ def save_validation_results():
 # Custom FedAvg strategy for experiment logging
 # ---------------------------------------------------------------------
 
-class RandomLoggingFedAvg(FedAvg):
+class FastestFirstFedAvg(FedAvg):
     """
-    Standard FedAvg with random client selection.
+    FedAvg with fastest-first client selection and experiment logging.
 
-    This class does not change the selection algorithm.
-    It records selected server nodes and client training metrics.
+    Selection policy:
+      Round 1: Randomly select the configured number of clients.
+      Later rounds: Prioritize clients without a successful timing
+                    measurement, while filling remaining slots with the
+                    fastest measured clients.
+      Once every client has a measurement: Select the clients with the
+                    lowest average historical training time.
+
+    Client identity for selection is the Flower node_id. Dataset
+    partition_id is retained separately for reporting.
     """
 
     def __init__(self, **kwargs):
@@ -400,6 +418,16 @@ class RandomLoggingFedAvg(FedAvg):
 
         self.round_start_times = {}
         self.selected_node_ids = {}
+        self.selection_stages = {}
+
+        # Historical local training-loop times, keyed by Flower node ID.
+        self.client_time_history = {}
+
+    def get_average_training_time(self, node_id: int) -> float:
+        """Return the mean of all successful timing measurements."""
+
+        times = self.client_time_history[node_id]
+        return sum(times) / len(times)
 
     def configure_train(
         self,
@@ -408,18 +436,99 @@ class RandomLoggingFedAvg(FedAvg):
         config: ConfigRecord,
         grid: Grid,
     ) -> Iterable[Message]:
-        """Record round start time and selected node IDs."""
+        """Select clients using random exploration then fastest-first."""
 
         start_time = time.perf_counter()
 
-        messages = list(
-            super().configure_train(
-                server_round,
-                arrays,
-                config,
-                grid,
+        # Respect FedAvg's behavior when training is disabled.
+        if self.fraction_train == 0.0:
+            self.round_start_times[server_round] = start_time
+            self.selected_node_ids[server_round] = []
+            self.selection_stages[server_round] = "training_disabled"
+            return []
+
+        # ---------------------------------------------------------
+        # ROUND 1: Random selection (same sampling as FedAvg)
+        # ---------------------------------------------------------
+        if server_round == 1:
+            messages = list(
+                super().configure_train(
+                    server_round,
+                    arrays,
+                    config,
+                    grid,
+                )
             )
-        )
+            selection_stage = "random_exploration"
+
+        else:
+            all_node_ids = sorted(list(grid.get_node_ids()))
+
+            # Match FedAvg's configured number of selected clients.
+            num_nodes = int(len(all_node_ids) * self.fraction_train)
+            target_size = max(num_nodes, self.min_train_nodes)
+            target_size = min(target_size, len(all_node_ids))
+
+            # A client is considered measured only after a successful
+            # training reply containing its actual training time.
+            unmeasured_clients = [
+                node_id
+                for node_id in all_node_ids
+                if node_id not in self.client_time_history
+            ]
+
+            # -----------------------------------------------------
+            # EXPLORATION: Cover clients not measured yet.
+            # -----------------------------------------------------
+            if unmeasured_clients:
+                selected_ids = unmeasured_clients[:target_size]
+                remaining_slots = target_size - len(selected_ids)
+
+                known_clients = sorted(
+                    self.client_time_history.keys(),
+                    key=lambda node_id: (
+                        self.get_average_training_time(node_id),
+                        node_id,
+                    ),
+                )
+
+                if remaining_slots > 0:
+                    selected_ids.extend(known_clients[:remaining_slots])
+
+                selection_stage = "coverage_exploration"
+
+            # -----------------------------------------------------
+            # EXPLOITATION: Select the fastest measured clients.
+            # -----------------------------------------------------
+            else:
+                ranked_clients = sorted(
+                    all_node_ids,
+                    key=lambda node_id: (
+                        self.get_average_training_time(node_id),
+                        node_id,
+                    ),
+                )
+
+                selected_ids = ranked_clients[:target_size]
+                selection_stage = "fastest_first"
+
+            # Construct the same message payload as standard FedAvg.
+            config["server-round"] = server_round
+
+            record = RecordDict(
+                {
+                    self.arrayrecord_key: arrays,
+                    self.configrecord_key: config,
+                }
+            )
+
+            messages = list(
+                self._construct_messages(
+                    record,
+                    selected_ids,
+                    MessageType.TRAIN,
+                )
+            )
 
         self.round_start_times[server_round] = start_time
 
@@ -429,12 +538,39 @@ class RandomLoggingFedAvg(FedAvg):
         ]
 
         self.selected_node_ids[server_round] = selected_ids
+        self.selection_stages[server_round] = selection_stage
 
         print(
             f"\n[ROUND {server_round}] "
+            f"Selection stage: {selection_stage}",
+            flush=True,
+        )
+        print(
+            f"[ROUND {server_round}] "
             f"Selected server node IDs: {selected_ids}",
             flush=True,
         )
+
+        if self.client_time_history:
+            ranking = sorted(
+                self.client_time_history.keys(),
+                key=lambda node_id: (
+                    self.get_average_training_time(node_id),
+                    node_id,
+                ),
+            )
+
+            print("[TIMING HISTORY: FASTEST TO SLOWEST]", flush=True)
+
+            for rank, node_id in enumerate(ranking, start=1):
+                avg_time = self.get_average_training_time(node_id)
+                num_measurements = len(self.client_time_history[node_id])
+
+                print(
+                    f"  {rank}. Node {node_id}: {avg_time:.3f}s "
+                    f"({num_measurements} measurements)",
+                    flush=True,
+                )
 
         return messages
 
@@ -443,7 +579,7 @@ class RandomLoggingFedAvg(FedAvg):
         server_round: int,
         replies: Iterable[Message],
     ) -> tuple[ArrayRecord | None, MetricRecord | None]:
-        """Record client metrics, then perform normal FedAvg."""
+        """Record client metrics and timings, then perform standard FedAvg."""
 
         replies = list(replies)
 
@@ -451,7 +587,6 @@ class RandomLoggingFedAvg(FedAvg):
         successful_partition_ids = []
 
         for reply in replies:
-
             if reply.has_error():
                 continue
 
@@ -463,9 +598,11 @@ class RandomLoggingFedAvg(FedAvg):
             train_loss = float(metrics["train_loss"])
             num_examples = int(metrics["num-examples"])
             num_batches = int(metrics["num-batches"])
+            actual_training_time = float(metrics["actual_training_time"])
 
-            actual_training_time = float(
-                metrics["actual_training_time"]
+            # Update this Flower node's timing history.
+            self.client_time_history.setdefault(node_id, []).append(
+                actual_training_time
             )
 
             time_per_sample_ms = (
@@ -495,14 +632,14 @@ class RandomLoggingFedAvg(FedAvg):
 
             print(
                 f"[ROUND {server_round}] "
-                f"Client {partition_id}: "
+                f"Client {partition_id} (node {node_id}): "
                 f"{actual_training_time:.3f}s | "
                 f"{num_examples} samples | "
                 f"{num_batches} batches",
                 flush=True,
             )
 
-        # Perform standard Flower FedAvg aggregation.
+        # Standard Flower FedAvg aggregation remains unchanged.
         aggregation_start = time.perf_counter()
 
         aggregated_arrays, aggregated_metrics = super().aggregate_train(
@@ -510,9 +647,7 @@ class RandomLoggingFedAvg(FedAvg):
             replies,
         )
 
-        aggregation_seconds = (
-            time.perf_counter() - aggregation_start
-        )
+        aggregation_seconds = time.perf_counter() - aggregation_start
 
         # Calculate elapsed time from selection until aggregation ends.
         round_start = self.round_start_times.get(server_round)
@@ -529,7 +664,6 @@ class RandomLoggingFedAvg(FedAvg):
 
         # Record aggregated metrics.
         if aggregated_metrics is not None:
-
             training_history.append({
                 "round": server_round,
                 "train_loss_weighted": aggregated_metrics.get(
@@ -542,37 +676,33 @@ class RandomLoggingFedAvg(FedAvg):
                 "num_successful_clients": len(round_client_times),
             })
 
-        # Record round timing.
+        # Record round timing and the selection stage.
         round_timing_history.append({
             "round": server_round,
-
+            "selection_stage": self.selection_stages.get(
+                server_round, ""
+            ),
             "selected_node_ids": ";".join(
                 str(x)
                 for x in self.selected_node_ids.get(server_round, [])
             ),
-
             "successful_partition_ids": ";".join(
                 str(x)
                 for x in successful_partition_ids
             ),
-
             "num_successful_clients": len(round_client_times),
-
             "mean_client_training_time_seconds": (
                 sum(round_client_times) / len(round_client_times)
                 if round_client_times else ""
             ),
-
             "max_client_training_time_seconds": (
                 max(round_client_times)
                 if round_client_times else ""
             ),
-
             "min_client_training_time_seconds": (
                 min(round_client_times)
                 if round_client_times else ""
             ),
-
             "pre_aggregation_elapsed_seconds": pre_aggregation_seconds,
             "aggregation_seconds": aggregation_seconds,
             "round_duration_seconds": round_duration,
@@ -600,7 +730,7 @@ app = ServerApp()
 
 @app.main()
 def main(grid: Grid, context: Context) -> None:
-    """Run random-selection federated learning and save its results."""
+    """Run fastest-first federated learning and save its results."""
 
     global CURRENT_BATCH_SIZE
 
@@ -659,7 +789,7 @@ def main(grid: Grid, context: Context) -> None:
     # Initialize FedAvg
     # -------------------------------------------------------------
 
-    strategy = RandomLoggingFedAvg(
+    strategy = FastestFirstFedAvg(
         fraction_train=FRACTION_TRAIN,
         fraction_evaluate=fraction_evaluate,
         min_train_nodes=MIN_TRAIN_NODES,
@@ -667,7 +797,7 @@ def main(grid: Grid, context: Context) -> None:
     )
 
     print(
-        "\nStarting random-selection experiment...",
+        "\nStarting fastest-first selection experiment...",
         flush=True,
     )
 
@@ -820,7 +950,7 @@ def main(grid: Grid, context: Context) -> None:
     # -------------------------------------------------------------
 
     print("\n" + "=" * 55)
-    print("RANDOM BASELINE EXPERIMENT COMPLETED")
+    print("FASTEST-FIRST EXPERIMENT COMPLETED")
     print("=" * 55)
 
     print(
