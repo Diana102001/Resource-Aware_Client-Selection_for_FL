@@ -11,7 +11,7 @@ EuroSAT RGB 64x64, MobileNetV2 from scratch, 5 clients with Dirichlet α = 0.1 (
 ## What is new
 
 * **Real hardware heterogeneity.** Each client is assigned a tier: `gpu` (trains on the Colab GPU), `cpu_2t` (CPU, 2 threads) or `cpu_1t` (CPU, 1 thread). There are no artificial delays; all times are measured. Clients run one at a time so they don't compete for the same vCPUs.
-* **Multiple seeds** (default 42, 43, 44) per strategy. The seed changes model initialisation, batch order and selection randomness; the data partition stays fixed.
+* **Multiple seeds** (default 42, 43, 44) per strategy. The seed changes model initialisation, batch order and selection randomness only. Client datasets are always built with the local seed 42, and the notebook checks that every client has the same number of samples as locally (2275, 6814, 1629, 792, 1448).
 * **Resume after disconnect.** Results are written to Google Drive every round, and finished strategy/seed runs are skipped on re-run.
 * **Extra outputs.** Test accuracy of the best-validation model, slowest-client time per round (parallel-deployment latency), a tier speed benchmark, and mean ± std tables and plots across seeds.
 
