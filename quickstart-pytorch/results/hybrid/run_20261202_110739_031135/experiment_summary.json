@@ -1,0 +1,14 @@
+{
+    "experiment_name": "hybrid",
+    "training_runtime_seconds": 3220.696903300006,
+    "training_runtime_minutes": 53.678281721666764,
+    "test_evaluation_time_seconds": 19.054964999988442,
+    "final_validation_accuracy": 0.6755555555555556,
+    "final_validation_loss": 1.3341979452815873,
+    "best_validation_accuracy": 0.6755555555555556,
+    "best_validation_round": 30,
+    "final_test_accuracy": 0.6807407407407408,
+    "final_test_loss": 1.31918164173762,
+    "completed_rounds": 30,
+    "experiment_end_time_utc": "2026-12-02T11:01:39.702650+00:00"
+}

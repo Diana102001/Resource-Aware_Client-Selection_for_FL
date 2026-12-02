@@ -1,8 +1,9 @@
-"""EuroSAT RGB: Flower server with random FedAvg experiment logging."""
+"""EuroSAT RGB: Flower server with hybrid client-selection experiment logging."""
 
 import csv
 import json
 import platform
+import random
 import sys
 import time
 from datetime import datetime, timezone
@@ -62,7 +63,7 @@ from pytorchexample.task import (
 # Experiment configuration and result storage
 # ---------------------------------------------------------------------
 
-EXPERIMENT_NAME = "fastest_first"
+EXPERIMENT_NAME = "hybrid"
 
 RESULTS_ROOT = Path("results")
 
@@ -146,14 +147,20 @@ def build_experiment_config(context):
     return {
         # Experiment identification
         "experiment_name": EXPERIMENT_NAME,
-        "selection_strategy": "fastest_first",
+        "selection_strategy": "hybrid",
         "selection_policy": (
-            "Round 1: random selection; subsequent rounds prioritize "
-            "clients without timing history; once all clients are measured, "
-            "select the clients with the lowest average historical "
-            "training time"
+            "Round 1: random selection; Round 2: select clients without "
+            "timing history plus the fastest measured client; Rounds 3-30: "
+            "select the two clients with the lowest average historical "
+            "training time and one client uniformly at random from the "
+            "remaining clients"
         ),
-        "selection_metric": "mean_actual_training_time_seconds",
+        "selection_metric": (
+            "mean_actual_training_time_seconds_for_fastest_two_plus_random"
+        ),
+        "fastest_clients_per_round": 2,
+        "random_clients_per_round": 1,
+        "selection_random_seed": BASE_SEED,
         "start_time_utc": datetime.now(timezone.utc).isoformat(),
 
         # Dataset
@@ -397,17 +404,17 @@ def save_validation_results():
 # Custom FedAvg strategy for experiment logging
 # ---------------------------------------------------------------------
 
-class FastestFirstFedAvg(FedAvg):
+class HybridFedAvg(FedAvg):
     """
-    FedAvg with fastest-first client selection and experiment logging.
+    FedAvg with hybrid client selection and experiment logging.
 
     Selection policy:
       Round 1: Randomly select the configured number of clients.
-      Later rounds: Prioritize clients without a successful timing
-                    measurement, while filling remaining slots with the
-                    fastest measured clients.
-      Once every client has a measurement: Select the clients with the
-                    lowest average historical training time.
+      Round 2: Prioritize clients without a successful timing measurement,
+               filling any remaining slot with the fastest measured client.
+      Rounds 3 onward: Select the two fastest clients by average historical
+                       training time, plus one randomly selected client from
+                       the remaining clients.
 
     Client identity for selection is the Flower node_id. Dataset
     partition_id is retained separately for reporting.
@@ -419,13 +426,11 @@ class FastestFirstFedAvg(FedAvg):
         self.round_start_times = {}
         self.selected_node_ids = {}
         self.selection_stages = {}
-
-        # Historical local training-loop times, keyed by Flower node ID.
         self.client_time_history = {}
+        self.selection_rng = random.Random(BASE_SEED)
 
     def get_average_training_time(self, node_id: int) -> float:
         """Return the mean of all successful timing measurements."""
-
         times = self.client_time_history[node_id]
         return sum(times) / len(times)
 
@@ -436,20 +441,17 @@ class FastestFirstFedAvg(FedAvg):
         config: ConfigRecord,
         grid: Grid,
     ) -> Iterable[Message]:
-        """Select clients using random exploration then fastest-first."""
+        """Select two fastest clients and one random remaining client."""
 
         start_time = time.perf_counter()
 
-        # Respect FedAvg's behavior when training is disabled.
         if self.fraction_train == 0.0:
             self.round_start_times[server_round] = start_time
             self.selected_node_ids[server_round] = []
             self.selection_stages[server_round] = "training_disabled"
             return []
 
-        # ---------------------------------------------------------
-        # ROUND 1: Random selection (same sampling as FedAvg)
-        # ---------------------------------------------------------
+        # Round 1 uses the same standard FedAvg random sampling.
         if server_round == 1:
             messages = list(
                 super().configure_train(
@@ -464,22 +466,17 @@ class FastestFirstFedAvg(FedAvg):
         else:
             all_node_ids = sorted(list(grid.get_node_ids()))
 
-            # Match FedAvg's configured number of selected clients.
             num_nodes = int(len(all_node_ids) * self.fraction_train)
             target_size = max(num_nodes, self.min_train_nodes)
             target_size = min(target_size, len(all_node_ids))
 
-            # A client is considered measured only after a successful
-            # training reply containing its actual training time.
             unmeasured_clients = [
                 node_id
                 for node_id in all_node_ids
                 if node_id not in self.client_time_history
             ]
 
-            # -----------------------------------------------------
-            # EXPLORATION: Cover clients not measured yet.
-            # -----------------------------------------------------
+            # Round 2: measure all clients before hybrid exploitation.
             if unmeasured_clients:
                 selected_ids = unmeasured_clients[:target_size]
                 remaining_slots = target_size - len(selected_ids)
@@ -497,9 +494,6 @@ class FastestFirstFedAvg(FedAvg):
 
                 selection_stage = "coverage_exploration"
 
-            # -----------------------------------------------------
-            # EXPLOITATION: Select the fastest measured clients.
-            # -----------------------------------------------------
             else:
                 ranked_clients = sorted(
                     all_node_ids,
@@ -509,10 +503,28 @@ class FastestFirstFedAvg(FedAvg):
                     ),
                 )
 
-                selected_ids = ranked_clients[:target_size]
-                selection_stage = "fastest_first"
+                # Choose the two fastest clients (or fewer if target_size < 2).
+                num_fastest = min(2, target_size)
+                fastest_ids = ranked_clients[:num_fastest]
 
-            # Construct the same message payload as standard FedAvg.
+                # Randomly choose the remaining slot(s) from clients not
+                # already selected. With the current configuration:
+                # 5 clients, 3 selected -> 2 fastest + 1 random.
+                remaining_clients = [
+                    node_id
+                    for node_id in all_node_ids
+                    if node_id not in fastest_ids
+                ]
+
+                random_slots = target_size - len(fastest_ids)
+                random_ids = self.selection_rng.sample(
+                    remaining_clients,
+                    k=min(random_slots, len(remaining_clients)),
+                )
+
+                selected_ids = fastest_ids + random_ids
+                selection_stage = "hybrid_fastest_plus_random"
+
             config["server-round"] = server_round
 
             record = RecordDict(
@@ -541,7 +553,7 @@ class FastestFirstFedAvg(FedAvg):
         self.selection_stages[server_round] = selection_stage
 
         print(
-            f"\n[ROUND {server_round}] "
+            f"\\n[ROUND {server_round}] "
             f"Selection stage: {selection_stage}",
             flush=True,
         )
@@ -600,7 +612,6 @@ class FastestFirstFedAvg(FedAvg):
             num_batches = int(metrics["num-batches"])
             actual_training_time = float(metrics["actual_training_time"])
 
-            # Update this Flower node's timing history.
             self.client_time_history.setdefault(node_id, []).append(
                 actual_training_time
             )
@@ -639,7 +650,6 @@ class FastestFirstFedAvg(FedAvg):
                 flush=True,
             )
 
-        # Standard Flower FedAvg aggregation remains unchanged.
         aggregation_start = time.perf_counter()
 
         aggregated_arrays, aggregated_metrics = super().aggregate_train(
@@ -649,7 +659,6 @@ class FastestFirstFedAvg(FedAvg):
 
         aggregation_seconds = time.perf_counter() - aggregation_start
 
-        # Calculate elapsed time from selection until aggregation ends.
         round_start = self.round_start_times.get(server_round)
 
         if round_start is not None:
@@ -662,7 +671,6 @@ class FastestFirstFedAvg(FedAvg):
             round_duration - aggregation_seconds,
         )
 
-        # Record aggregated metrics.
         if aggregated_metrics is not None:
             training_history.append({
                 "round": server_round,
@@ -676,7 +684,6 @@ class FastestFirstFedAvg(FedAvg):
                 "num_successful_clients": len(round_client_times),
             })
 
-        # Record round timing and the selection stage.
         round_timing_history.append({
             "round": server_round,
             "selection_stage": self.selection_stages.get(
@@ -708,7 +715,6 @@ class FastestFirstFedAvg(FedAvg):
             "round_duration_seconds": round_duration,
         })
 
-        # Save after every completed training round.
         save_training_results()
 
         print(
@@ -730,7 +736,7 @@ app = ServerApp()
 
 @app.main()
 def main(grid: Grid, context: Context) -> None:
-    """Run fastest-first federated learning and save its results."""
+    """Run hybrid federated learning and save its results."""
 
     global CURRENT_BATCH_SIZE
 
@@ -789,7 +795,7 @@ def main(grid: Grid, context: Context) -> None:
     # Initialize FedAvg
     # -------------------------------------------------------------
 
-    strategy = FastestFirstFedAvg(
+    strategy = HybridFedAvg(
         fraction_train=FRACTION_TRAIN,
         fraction_evaluate=fraction_evaluate,
         min_train_nodes=MIN_TRAIN_NODES,
@@ -797,7 +803,7 @@ def main(grid: Grid, context: Context) -> None:
     )
 
     print(
-        "\nStarting fastest-first selection experiment...",
+        "\nStarting hybrid client-selection experiment...",
         flush=True,
     )
 
@@ -950,7 +956,7 @@ def main(grid: Grid, context: Context) -> None:
     # -------------------------------------------------------------
 
     print("\n" + "=" * 55)
-    print("FASTEST-FIRST EXPERIMENT COMPLETED")
+    print("HYBRID EXPERIMENT COMPLETED")
     print("=" * 55)
 
     print(

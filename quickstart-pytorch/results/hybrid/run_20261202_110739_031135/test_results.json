@@ -1,0 +1,10 @@
+{
+    "model_evaluated": "final_model",
+    "test_loss": 1.31918164173762,
+    "test_accuracy": 0.6807407407407408,
+    "test_accuracy_percentage": 68.07407407407408,
+    "num_test_samples": 5400,
+    "test_evaluation_time_seconds": 19.054964999988442,
+    "best_validation_accuracy": 0.6755555555555556,
+    "best_validation_round": 30
+}
